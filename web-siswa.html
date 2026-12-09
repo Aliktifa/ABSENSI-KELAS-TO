@@ -240,7 +240,8 @@
       </div>
 
       <p class="text-center text-xs text-slate-400 mt-4">
-        Siswa hanya dapat mengisi absensi. Pengaturan & rekap kelas dikelola oleh Wali Kelas.
+        Siswa hanya dapat mengisi absensi. Pengaturan &amp; rekap kelas dikelola oleh Wali Kelas.
+        <span id="studentCloudBadge" class="inline-block ml-1 font-semibold text-emerald-600">• Terhubung ke Google Drive</span>
       </p>
     </section>
 
@@ -852,7 +853,7 @@
           endTime: '08:00',
           requirePin: false,
           studentPin: 'KELAS11',
-          webhookUrl: ''
+          webhookUrl: 'https://script.google.com/macros/s/AKfycbwbIF_pv60i1okaod1AazoamPLprXxMhF7YNjYHQqzBz_KwLkoLRUON6MtyZ7PRcco/exec'
         },
         students,
         records
@@ -944,12 +945,21 @@ function doGet(e) {
 
     var sheet = ss.getSheetByName('Absensi');
     var rows = [];
+    var tz = Session.getScriptTimeZone() || 'Asia/Jakarta';
     if (sheet && sheet.getLastRow() >= 2) {
       var values = sheet.getDataRange().getValues();
       for (var i = 1; i < values.length; i++) {
+        var rawDate = values[i][0];
+        var rawTime = values[i][1];
+        var fmtDate = (rawDate instanceof Date)
+          ? Utilities.formatDate(rawDate, tz, 'yyyy-MM-dd')
+          : String(rawDate || '');
+        var fmtTime = (rawTime instanceof Date)
+          ? Utilities.formatDate(rawTime, tz, 'HH:mm')
+          : String(rawTime || '');
         rows.push({
-          date: String(values[i][0] || ''),
-          time: String(values[i][1] || ''),
+          date: fmtDate,
+          time: fmtTime,
           className: String(values[i][2] || ''),
           nis: String(values[i][3] || ''),
           studentName: String(values[i][4] || ''),
@@ -1170,6 +1180,9 @@ function doGet(e) {
             if (!parsed.activeClassId || !parsed.classes.some(c => c.id === parsed.activeClassId)) {
               parsed.activeClassId = parsed.classes[0].id;
             }
+            if (!parsed.settings.webhookUrl) {
+              parsed.settings.webhookUrl = 'https://script.google.com/macros/s/AKfycbwbIF_pv60i1okaod1AazoamPLprXxMhF7YNjYHQqzBz_KwLkoLRUON6MtyZ7PRcco/exec';
+            }
             parsed.students.forEach(st => {
               if (!st.classId) st.classId = parsed.classes[0].id;
             });
@@ -1357,6 +1370,18 @@ function doGet(e) {
       } else {
         reqBadge.textContent = 'Opsional';
         reqBadge.className = 'text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-200 text-slate-600';
+      }
+
+      // Status koneksi cloud
+      const cloudBadge = document.getElementById('studentCloudBadge');
+      if (cloudBadge) {
+        if (state.settings.webhookUrl && state.settings.webhookUrl.startsWith('https://')) {
+          cloudBadge.textContent = '• Terhubung ke Google Drive';
+          cloudBadge.className = 'inline-block ml-1 font-semibold text-emerald-600';
+        } else {
+          cloudBadge.textContent = '• Mode Lokal';
+          cloudBadge.className = 'inline-block ml-1 font-semibold text-slate-400';
+        }
       }
 
       // Tombol submit
@@ -2105,10 +2130,20 @@ function doGet(e) {
     });
 
     // Pengaturan Web Siswa
+    function normalizeCloudDate(val) {
+      const raw = String(val || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+      const d = new Date(raw);
+      if (!isNaN(d.getTime())) {
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      }
+      return '';
+    }
+
     function applyCloudRows(rows) {
       let added = 0;
       rows.forEach(r => {
-        const dt = String(r.date || '').slice(0, 10);
+        const dt = normalizeCloudDate(r.date);
         if (!dt) return;
         const st = state.students.find(x => x.id === r.studentId || x.nis === String(r.nis));
         if (!st) return;
