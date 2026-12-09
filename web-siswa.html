@@ -859,9 +859,28 @@
       };
     }
 
-    const GAS_CODE_TEMPLATE = `function doPost(e) {
+    const GAS_CODE_TEMPLATE = `function getOrCreateSs() {
+  var ssName = 'Rekap Absensi Kelas';
+  var files = DriveApp.getFilesByName(ssName);
+  return files.hasNext() ? SpreadsheetApp.open(files.next()) : SpreadsheetApp.create(ssName);
+}
+
+function doPost(e) {
   try {
     var data = JSON.parse(e.postData.contents);
+    if (data.action === 'saveConfig') {
+      var ssCfg = getOrCreateSs();
+      var cfgSheet = ssCfg.getSheetByName('Config') || ssCfg.insertSheet('Config');
+      cfgSheet.getRange('A1').setValue(JSON.stringify({
+        settings: data.settings || {},
+        classes: data.classes || [],
+        students: data.students || [],
+        updatedAt: Date.now()
+      }));
+      return ContentService.createTextOutput(JSON.stringify({ ok: true, saved: 'config' }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     var folderName = 'Foto Absensi Kelas';
     var folders = DriveApp.getFoldersByName(folderName);
     var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(folderName);
@@ -876,9 +895,7 @@
       photoUrl = file.getUrl();
     }
 
-    var ssName = 'Rekap Absensi Kelas';
-    var files = DriveApp.getFilesByName(ssName);
-    var ss = files.hasNext() ? SpreadsheetApp.open(files.next()) : SpreadsheetApp.create(ssName);
+    var ss = getOrCreateSs();
     var sheet = ss.getSheetByName('Absensi') || ss.insertSheet('Absensi');
     if (sheet.getLastRow() === 0) {
       sheet.appendRow(['Tanggal', 'Jam', 'Kelas', 'NIS', 'Nama Siswa', 'Status', 'Keterangan', 'Lokasi', 'Link Foto Drive', 'StudentID']);
@@ -909,27 +926,42 @@ function gasOutput(e, obj) {
 function doGet(e) {
   try {
     var files = DriveApp.getFilesByName('Rekap Absensi Kelas');
-    if (!files.hasNext()) return gasOutput(e, { ok: true, rows: [] });
+    if (!files.hasNext()) return gasOutput(e, { ok: true, rows: [], config: null });
     var ss = SpreadsheetApp.open(files.next());
-    var sheet = ss.getSheetByName('Absensi');
-    if (!sheet || sheet.getLastRow() < 2) return gasOutput(e, { ok: true, rows: [] });
-    var values = sheet.getDataRange().getValues();
-    var rows = [];
-    for (var i = 1; i < values.length; i++) {
-      rows.push({
-        date: String(values[i][0] || ''),
-        time: String(values[i][1] || ''),
-        className: String(values[i][2] || ''),
-        nis: String(values[i][3] || ''),
-        studentName: String(values[i][4] || ''),
-        status: String(values[i][5] || ''),
-        note: String(values[i][6] || ''),
-        location: String(values[i][7] || ''),
-        photoUrl: String(values[i][8] || ''),
-        studentId: String(values[i][9] || '')
-      });
+
+    var cfgSheet = ss.getSheetByName('Config');
+    var configObj = null;
+    if (cfgSheet) {
+      var rawCfg = String(cfgSheet.getRange('A1').getValue() || '');
+      if (rawCfg) {
+        try { configObj = JSON.parse(rawCfg); } catch (errCfg) {}
+      }
     }
-    return gasOutput(e, { ok: true, rows: rows });
+
+    if (e && e.parameter && e.parameter.action === 'getConfig') {
+      return gasOutput(e, { ok: true, config: configObj });
+    }
+
+    var sheet = ss.getSheetByName('Absensi');
+    var rows = [];
+    if (sheet && sheet.getLastRow() >= 2) {
+      var values = sheet.getDataRange().getValues();
+      for (var i = 1; i < values.length; i++) {
+        rows.push({
+          date: String(values[i][0] || ''),
+          time: String(values[i][1] || ''),
+          className: String(values[i][2] || ''),
+          nis: String(values[i][3] || ''),
+          studentName: String(values[i][4] || ''),
+          status: String(values[i][5] || ''),
+          note: String(values[i][6] || ''),
+          location: String(values[i][7] || ''),
+          photoUrl: String(values[i][8] || ''),
+          studentId: String(values[i][9] || '')
+        });
+      }
+    }
+    return gasOutput(e, { ok: true, rows: rows, config: configObj });
   } catch (err) {
     return gasOutput(e, { ok: false, error: err.toString() });
   }
@@ -1664,6 +1696,7 @@ function doGet(e) {
       state.classes.push({ id: newId, name });
       state.activeClassId = newId;
       saveState();
+      syncConfigToCloud();
       document.getElementById('newClassNameInput').value = '';
       renderAll();
       showToast(`Kelas "${name}" berhasil ditambahkan!`);
@@ -1702,6 +1735,7 @@ function doGet(e) {
           state.settings.className = newName;
         }
         saveState();
+        syncConfigToCloud();
         renderAll();
         closeEditClassModal();
         showToast(`Nama kelas diubah menjadi "${newName}".`);
@@ -1728,6 +1762,7 @@ function doGet(e) {
         state.students = state.students.filter(st => st.classId !== cid);
         if (state.activeClassId === cid) state.activeClassId = state.classes[0].id;
         saveState();
+        syncConfigToCloud();
         renderAll();
         showToast('Kelas dihapus.', 'info');
       }
@@ -1967,6 +2002,7 @@ function doGet(e) {
     document.getElementById('btnTogglePortalQuick').addEventListener('click', () => {
       state.settings.isOpen = !state.settings.isOpen;
       saveState();
+      syncConfigToCloud();
       renderAll();
       showToast(state.settings.isOpen ? 'Web Siswa dibuka untuk absensi.' : 'Web Siswa ditutup.');
     });
@@ -2120,6 +2156,89 @@ function doGet(e) {
       });
     }
 
+    async function syncConfigToCloud(silent = true) {
+      const url = state.settings.webhookUrl;
+      if (!url || !url.startsWith('https://')) return;
+      const safeSettings = Object.assign({}, state.settings);
+      delete safeSettings.teacherPin;
+      const body = JSON.stringify({
+        action: 'saveConfig',
+        settings: safeSettings,
+        classes: state.classes,
+        students: state.students
+      });
+      try {
+        await fetch(url, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body
+        });
+        if (!silent) showToast('Pengaturan & daftar siswa disinkronkan ke Google Sheets!');
+      } catch (e) {
+        try {
+          await fetch(url, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body
+          });
+          if (!silent) showToast('Pengaturan & daftar siswa dikirim ke Google Sheets!');
+        } catch (err2) {}
+      }
+    }
+
+    function applyCloudConfig(cfg) {
+      if (!cfg) return false;
+      let changed = false;
+      if (cfg.settings && typeof cfg.settings === 'object') {
+        const keepUrl = state.settings.webhookUrl;
+        const keepPin = state.settings.teacherPin;
+        state.settings = Object.assign({}, state.settings, cfg.settings, {
+          webhookUrl: keepUrl || cfg.settings.webhookUrl || '',
+          teacherPin: keepPin
+        });
+        changed = true;
+      }
+      if (Array.isArray(cfg.classes) && cfg.classes.length > 0) {
+        state.classes = cfg.classes;
+        if (!state.classes.some(c => c.id === state.activeClassId)) {
+          state.activeClassId = state.classes[0].id;
+        }
+        changed = true;
+      }
+      if (Array.isArray(cfg.students)) {
+        state.students = cfg.students;
+        changed = true;
+      }
+      if (changed) {
+        saveState();
+        renderAll();
+      }
+      return changed;
+    }
+
+    async function loadConfigFromCloud() {
+      const url = state.settings.webhookUrl;
+      if (!url || !url.startsWith('https://')) return;
+      const sep = url.includes('?') ? '&' : '?';
+      const cfgUrl = `${url}${sep}action=getConfig`;
+      try {
+        const res = await fetch(cfgUrl, { redirect: 'follow' });
+        const data = await res.json();
+        if (data && data.ok && data.config) {
+          applyCloudConfig(data.config);
+          return;
+        }
+      } catch (e) {}
+      try {
+        const data = await fetchCloudJsonp(cfgUrl);
+        if (data && data.ok && data.config) {
+          applyCloudConfig(data.config);
+        }
+      } catch (err2) {}
+    }
+
     document.getElementById('btnSyncFromCloud').addEventListener('click', async () => {
       const url = state.settings.webhookUrl;
       if (!url || !url.startsWith('https://')) {
@@ -2131,6 +2250,7 @@ function doGet(e) {
         const res = await fetch(url, { redirect: 'follow' });
         const data = await res.json();
         if (data && data.ok && Array.isArray(data.rows)) {
+          if (data.config) applyCloudConfig(data.config);
           applyCloudRows(data.rows);
           return;
         }
@@ -2138,6 +2258,7 @@ function doGet(e) {
       try {
         const data = await fetchCloudJsonp(url);
         if (data && data.ok && Array.isArray(data.rows)) {
+          if (data.config) applyCloudConfig(data.config);
           applyCloudRows(data.rows);
         } else {
           showToast('Gagal membaca data dari Google Sheets.', 'error');
@@ -2212,6 +2333,7 @@ function doGet(e) {
       state.settings.studentPin = document.getElementById('cfgStudentPin').value.trim().toUpperCase() || 'KELAS11';
       state.settings.webhookUrl = document.getElementById('cfgWebhookUrl').value.trim();
       saveState();
+      syncConfigToCloud(false);
       renderAll();
       showToast('Pengaturan Web Siswa berhasil disimpan!');
     });
@@ -2321,6 +2443,7 @@ function doGet(e) {
 
           if (imported > 0) {
             saveState();
+            syncConfigToCloud();
             renderAll();
             const activeCls = getActiveClassObj();
             showToast(`Berhasil mengimpor ${imported} siswa ke ${activeCls ? activeCls.name : 'kelas'}` + (skipped ? ` (${skipped} duplikat dilewati)` : '') + '.');
@@ -2349,6 +2472,7 @@ function doGet(e) {
         name
       });
       saveState();
+      syncConfigToCloud();
       document.getElementById('newStudentNis').value = '';
       document.getElementById('newStudentName').value = '';
       renderAll();
@@ -2373,6 +2497,7 @@ function doGet(e) {
       const id = delBtn.dataset.deleteStudent;
       state.students = state.students.filter(s => s.id !== id);
       saveState();
+      syncConfigToCloud();
       renderAll();
       showToast('Siswa dihapus dari daftar kelas.', 'info');
     });
@@ -2397,6 +2522,7 @@ function doGet(e) {
         st.nis = nis;
         st.name = name;
         saveState();
+        syncConfigToCloud();
         renderAll();
         closeEditStudentModal();
         showToast(`Data siswa ${name} berhasil diperbarui.`);
@@ -2460,6 +2586,7 @@ function doGet(e) {
     // Init
     initTheme();
     renderAll();
+    loadConfigFromCloud();
   </script>
 </body>
 </html>
